@@ -1,6 +1,6 @@
 # Coordination-Caution
 
-This repository contains the paper, code, and datasets for **[Why Do Language Models Walk Away from Profitable Coordination?](paper/Coordination_Caution.pdf)** (Jingmin An, Qian Wang, and Fang Fang, Peking University).
+This repository contains the paper, code, and datasets for **[Why Do Language Models Walk Away from Profitable Coordination?](paper/Coordination_Caution.pdf)**.
 
 **Paper PDF:** [GitHub Viewer](https://github.com/LilTiger/Coordination-Caution/blob/main/paper/Coordination_Caution.pdf) · [Direct PDF](https://raw.githubusercontent.com/LilTiger/Coordination-Caution/main/paper/Coordination_Caution.pdf)
 
