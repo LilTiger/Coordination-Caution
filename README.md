@@ -1,6 +1,8 @@
 # Coordination-Caution
 
-This repository contains the code and datasets for the paper **"Why Do Language Models Walk Away from Profitable Coordination?"**.
+This repository contains the paper, code, and datasets for **[Why Do Language Models Walk Away from Profitable Coordination?](paper/Coordination_Caution.pdf)** (Jingmin An, Qian Wang, and Fang Fang, Peking University).
+
+**Paper PDF:** [GitHub Viewer](https://github.com/LilTiger/Coordination-Caution/blob/main/paper/Coordination_Caution.pdf) · [Direct PDF](https://raw.githubusercontent.com/LilTiger/Coordination-Caution/main/paper/Coordination_Caution.pdf)
 
 When five concept choices sit beside a modest fixed outside option (`Hold`, or `Option X` across six languages) with undisclosed match odds, instruction-tuned language models routinely walk away from profitable coordination. This codebase decouples strategic partner distrust from missing probabilities through minimal-pair prompts, isolates single-token discourse pivots and checklist overshoot across the critical payoff boundary $R^*$, extracts an orthogonalized late-layer residual caution direction $\hat{u}_{\mathrm{caution}}^{\perp}$, tests causal control across six languages and three scripts, and compares pretrained-base and instruction-tuned representations on `Gemma-4-31B`.
 
