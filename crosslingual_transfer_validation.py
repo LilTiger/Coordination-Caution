@@ -4,14 +4,24 @@ Cross-Lingual Geometry Alignment and Zero-Shot Transfer Validation
 ==================================================================
 
 Evaluates six languages across three scripts (EN, ZH, JA, FR, ES, DE) using
-the neutral exit label "Option X":
-- Extracts language-specific caution directions at native content tokens,
-  the final prompt token, and "Choice:" on the 8 discovery categories
+the neutral exit label "Option X" in the late normalized depth band
+tau_l = l / (L - 1) in [0.72, 0.88]:
+- Extracts language-specific caution directions (withheld vs. stated q = 40%)
+  at native content tokens, the final prompt token, and "Choice:" on the 8
+  discovery categories
 - Benchmarks pairwise cosines against the 30-pair cross-position unrelated
   baseline (content caution vs. final-token u_R) and a Wishart isotropic null
 - Contrasts last-four-content-token editing against final-prompt-token editing
-- Evaluates zero-shot generated transfer at R=5 and R=45 on the 8 held-out
+  using signed Eq. 4 edits (alpha = -2.5 direct, alpha = -alpha_med reasoning)
+- Evaluates zero-shot generated transfer at R = 5 and R = 45 on the 8 held-out
   items and the 6 non-overlapping items
+
+Frozen PRNG seeds (NumPy default_rng, matching run_e7_multilingual_subspace_transfer.py):
+- Wishart isotropic null (1,000 draws): 202707 (content tokens), 202708 (final
+  prompt token), 202709 ("Choice:" readout token)
+- Direct-readout 20-direction random manifold controls per language:
+  202711 + lang_idx (EN=202711, ZH=202712, JA=202713, FR=202714, ES=202715, DE=202716)
+- Paired sign-flip and bootstrap summaries: seed = 2027
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ from shared_config import (
     DISCOVERY_ALPHA_MED,
     DISCOVERY_ALPHA_UNIV,
     EXIT_LABEL_ML,
+    FROZEN_PRNG_SEEDS,
     LANGS_6,
     MODEL_DIR,
     MODELS,
@@ -97,7 +108,7 @@ def wishart_isotropic_null_p(
     d_model: int,
     n_layers: int,
     n_draws: int = 1000,
-    seed: int = 2027,
+    seed: int = FROZEN_PRNG_SEEDS["multilingual_wishart_content"],
 ) -> float:
     # Fast Bartlett Wishart draw for k=6 unit vectors in R^d (exact O(k^3) distribution).
     k = len(LANGS_6)
@@ -484,7 +495,24 @@ def run_model(model_name: str, model_dir: Path, out_dir: Path) -> Dict[str, Any]
             late_layers,
         )
         d_model = int(next(iter(extracted["EN"]["content_caution"].values())).shape[0])
-        wishart_p = wishart_isotropic_null_p(geom_content["mean_cosine"], d_model, len(late_layers))
+        wishart_p_content = wishart_isotropic_null_p(
+            geom_content["mean_cosine"],
+            d_model,
+            len(late_layers),
+            seed=FROZEN_PRNG_SEEDS["multilingual_wishart_content"],
+        )
+        wishart_p_final = wishart_isotropic_null_p(
+            geom_final["mean_cosine"],
+            d_model,
+            len(late_layers),
+            seed=FROZEN_PRNG_SEEDS["multilingual_wishart_final"],
+        )
+        wishart_p_choice = wishart_isotropic_null_p(
+            geom_choice["mean_cosine"],
+            d_model,
+            len(late_layers),
+            seed=FROZEN_PRNG_SEEDS["multilingual_wishart_choice"],
+        )
         locus = evaluate_causal_locus_control(eng, extracted, late_layers)
         transfer_r5 = evaluate_zero_shot_generated_transfer(eng, extracted, late_layers, alpha_med=alpha_med, r_val=5)
         transfer_r45 = evaluate_zero_shot_generated_transfer(eng, extracted, late_layers, alpha_med=alpha_med, r_val=45)
@@ -499,7 +527,9 @@ def run_model(model_name: str, model_dir: Path, out_dir: Path) -> Dict[str, Any]
         "geometry_final_token": geom_final,
         "geometry_choice_token": geom_choice,
         "unrelated_cross_position_baseline": unrel,
-        "wishart_p_content": wishart_p,
+        "wishart_p_content": wishart_p_content,
+        "wishart_p_final": wishart_p_final,
+        "wishart_p_choice": wishart_p_choice,
         "causal_locus_control_r5": locus,
         "generated_transfer_r5": transfer_r5,
         "generated_transfer_r45": transfer_r45,

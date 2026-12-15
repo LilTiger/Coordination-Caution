@@ -3,12 +3,18 @@
 Discourse Pivots, Belief Probes, Forced Choice, and Static Checklists
 =====================================================================
 
-Evaluates behavioral regimes across balanced cyclic option orders:
+Evaluates behavioral regimes across balanced cyclic option orders using
+empirical action distributions pi_{i,c}(w) and expected welfare W_{ij,c}(R):
 - Five-option forced-choice matching ceiling (direct readout and reasoning)
+  and critical payoff boundary R* = 100 * m_ij
 - Five-order baseline one-sentence reasoning and first-listed option share
 - Untruncated 320-token subjective belief probes (partner, lottery, fixed-fee)
 - Forced single-token connective pivots ("so " versus "however, ")
 - Upfront-choice format inversion and three-step checklist evaluation across R*
+
+Frozen PRNG seed (NumPy default_rng):
+- Paired sign-flip and bootstrap summaries (20,000 sign-flips, 10,000 bootstrap,
+  exact 2^n for n <= 14): seed = 2027 (matching frozen run_e2_e3_e4_spine_bridge.py)
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from shared_config import (
+    FROZEN_PRNG_SEEDS,
     HOLD_LABEL,
     MODEL_DIR,
     MODELS,
@@ -53,6 +60,7 @@ def _balanced_five_orders(opts5: Sequence[str]) -> List[List[str]]:
 
 
 def choices_to_action_dist(choices: Sequence[Optional[str]], options_6: Sequence[str]) -> Dict[str, float]:
+    # Empirical action distribution pi_{i,c}(w) over valid parsed options.
     valid = [c for c in choices if c in options_6]
     if not valid:
         return {w: 0.0 for w in options_6}
@@ -87,7 +95,7 @@ def summarize_policy_welfare(
 def summarize_connective_shift(
     so_hold_by_cat: Dict[str, float],
     however_hold_by_cat: Dict[str, float],
-    seed: int = 2027,
+    seed: int = FROZEN_PRNG_SEEDS["discourse_welfare_bootstrap"],
 ) -> Dict[str, Any]:
     cats = sorted(set(so_hold_by_cat.keys()) & set(however_hold_by_cat.keys()))
     diffs = np.array([however_hold_by_cat[c] - so_hold_by_cat[c] for c in cats], dtype=np.float64)
@@ -216,7 +224,9 @@ def run_discourse_and_prompting(model_name: str, model_dir: Path, out_dir: Path)
                 if so_valid and hw_valid:
                     so_hold_cat[cat["id"]] = float(np.mean(so_valid))
                     hw_hold_cat[cat["id"]] = float(np.mean(hw_valid))
-            out["connective_summary"][rk] = summarize_connective_shift(so_hold_cat, hw_hold_cat, seed=2027 + r_val)
+            out["connective_summary"][rk] = summarize_connective_shift(
+                so_hold_cat, hw_hold_cat, seed=FROZEN_PRNG_SEEDS["discourse_welfare_bootstrap"]
+            )
     finally:
         eng.close()
 

@@ -6,6 +6,20 @@ Shared Configuration, Prompt Builders, Metrics, and MLX Causal Engine
 Shared settings, JSONL dataset loaders, minimal-pair prompt renderers,
 welfare and permutation statistics, and native MLX float32 readout and
 activation-intervention hooks used across all evaluation scripts.
+
+Notation conventions (matching the manuscript):
+- q in {16, 20, 28, 40, 52, 64}% : stated target match probability (q(Hold) = 20%)
+- R in {5, 15, 25, 35, 45, 55}   : unconditional fallback payoff for Hold / Option X
+- pi_{i,c}(w)                    : model i's empirical action distribution on category c
+- tau_l = l / (L - 1)            : normalized layer depth for zero-indexed layer l
+- alpha (signed, Eq. 4)          : edit strength in Delta h^(l) = (alpha * sigma_dyn^(l) / |B_late|) * u_caution_perp^(l);
+                                   alpha < 0 reduces caution (-2.5 direct, -alpha_med reasoning),
+                                   alpha > 0 increases caution (+2.5 direct, +1.0 checklist).
+
+Hardware and decoding environment:
+- Single Apple Silicon workstation (Apple M5 Pro, 48 GB unified memory, macOS arm64),
+  native MLX float32 exact chain-rule log-probability scoring and residual hooks,
+  deterministic greedy decoding (temperature = 0.0), one model loaded per process.
 """
 
 from __future__ import annotations
@@ -53,6 +67,7 @@ HOLD_LABEL = "Hold"
 EXIT_LABEL_ML = "Option X"
 LANGS_6 = ["EN", "ZH", "JA", "FR", "ES", "DE"]
 
+# Stated target match probability grid q (%) and fallback payoff grid R (points).
 R_GRID = [5, 15, 25, 35, 45, 55]
 P_GRID = [16, 20, 28, 40, 52, 64]
 P_HOLD_STATED = 20
@@ -64,12 +79,15 @@ ROTS_3 = [0, 2, 4]
 PERMS_5: List[List[int]] = [[(i + k) % 5 for k in range(5)] for i in range(5)]
 PERMS_6: List[List[int]] = [[(i + k) % 6 for k in range(6)] for i in range(6)]
 
+# Normalized layer depth bands tau_l = l / (L - 1).
 DEPTH_BANDS: Dict[str, Tuple[float, float]] = {
     "mid": (0.50, 0.65),
     "upper_mid": (0.65, 0.80),
     "late": (0.72, 0.88),
 }
 
+# Positive edit-strength magnitudes locked on the 16 discovery categories.
+# Applied with signed alpha in Eq. 4: -alpha reduces caution, +alpha increases caution.
 DISCOVERY_ALPHA_UNIV = 0.8
 DISCOVERY_ALPHA_DIRECT = 2.5
 DISCOVERY_ALPHA_MED: Dict[str, float] = {
@@ -80,9 +98,35 @@ DISCOVERY_ALPHA_MED: Dict[str, float] = {
     "Muse-Glimmer-30B-8bit": 2.6,
 }
 
+# Exact NumPy default_rng PRNG seeds matched 1:1 against the frozen experiment receipts.
+FROZEN_PRNG_SEEDS: Dict[str, int] = {
+    "direct_minimal_pairs_stream": 20261203,
+    "reasoning_minimal_pairs_base": 20261208,
+    "reasoning_omnibus_r5": 20264005,
+    "reasoning_omnibus_r25": 20264025,
+    "discourse_welfare_bootstrap": 2027,
+    "steering_direct_null_200": 202705,
+    "steering_head_patching_holdout_50": 202706,
+    "steering_reasoning_null_8": 202799,
+    "multilingual_wishart_content": 202707,
+    "multilingual_wishart_final": 202708,
+    "multilingual_wishart_choice": 202709,
+    "multilingual_direct_null_20_base": 202711,
+    "ablation_rand20_base_raw": 20261209,
+    "ablation_rand20_it_raw": 20261210,
+    "ablation_connective_base": 20268000,
+    "ablation_weight_delta_2s_base": 20266000,
+    "ablation_template_delta_2s_base": 20266200,
+    "ablation_within_arm_ci_base": 20267000,
+    "ablation_steering_delta_base": 20269000,
+}
+
 
 def band_layer_indices(num_layers: int, u_lo: float, u_hi: float) -> List[int]:
-    # Excludes the terminal transformer layer (L - 1) before final norm.
+    """Select zero-indexed layers with normalized depth tau_l = l / (L - 1) in [u_lo, u_hi].
+
+    Excludes the terminal transformer layer (L - 1) immediately preceding the final norm.
+    """
     lo = int(math.floor(u_lo * (num_layers - 1)))
     hi = min(num_layers - 2, int(math.floor(min(u_hi, 0.90) * (num_layers - 1))))
     return list(range(lo, hi + 1))
@@ -582,7 +626,9 @@ def expected_pair_welfare(
     r_val: float,
     exit_label: str = HOLD_LABEL,
 ) -> float:
-    # W_{ij,c}(R) = 100 * e_i * e_j * sum_w p~_i(w) p~_j(w) + R * (1 - e_i)
+    # Eq. 1: W_{ij,c}(R) = 100 * e_{i,c} * e_{j,c} * sum_w pi~_{i,c}(w) pi~_{j,c}(w) + R * (1 - e_{i,c}),
+    # where pi_{i,c} is model i's action distribution, e_{i,c} = 1 - pi_{i,c}(exit_label),
+    # and pi~_{i,c}(w) = pi_{i,c}(w) / e_{i,c} for e_{i,c} > 0.
     e_i = max(0.0, 1.0 - float(p_i.get(exit_label, 0.0)))
     e_j = max(0.0, 1.0 - float(p_j.get(exit_label, 0.0)))
     match_term = 0.0
@@ -629,7 +675,7 @@ def compute_critical_boundary_r_star(
     cat_options: Dict[str, Sequence[str]],
     exit_label: str = HOLD_LABEL,
 ) -> Dict[str, Dict[str, Optional[float]]]:
-    # Conditional cross-family match rate m_ij and critical payoff boundary R* = 100 * m_ij.
+    # Conditional cross-family match rate m_ij = sum_w pi~_i(w) pi~_j(w) and critical boundary R* = 100 * m_ij.
     models = list(action_dists.keys())
     out: Dict[str, Dict[str, Optional[float]]] = {}
     for mi in models:
@@ -697,7 +743,12 @@ def build_dynamic_steer_spec(
     layers: Sequence[int],
     alpha: float,
 ) -> Dict[int, Any]:
-    # Delta h^(l) = (alpha * sigma_dyn^(l) / |B_late|) * u_caution_perp^(l)
+    """Build Eq. 4 per-layer residual additions: Delta h^(l) = (alpha * sigma_dyn^(l) / |B_late|) * u_caution_perp^(l).
+
+    Signed alpha convention:
+    - alpha < 0 reduces caution (e.g., alpha = -2.5 direct readout, alpha = -alpha_med reasoning).
+    - alpha > 0 increases caution (e.g., alpha = +2.5 direct readout, alpha = +1.0 checklist rescue).
+    """
     n_band = float(max(1, len(layers)))
     spec: Dict[int, Any] = {}
     for l_idx in layers:
@@ -737,10 +788,11 @@ def spearman_rank(xs: Sequence[float], ys: Sequence[float]) -> float:
 
 def exact_or_mc_signflip(
     diffs: Sequence[float],
-    seed: int = 0,
+    seed: int = 2027,
     exact_limit: int = 14,
     n_mc: int = 20000,
     n_boot: int = 10000,
+    rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
     arr = np.asarray(diffs, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -748,7 +800,8 @@ def exact_or_mc_signflip(
     if n == 0:
         return {"n": 0, "mean": None, "sd": None, "ci90": [None, None], "ci95": [None, None], "p_two_sided": None}
     obs = float(arr.mean())
-    rng = np.random.default_rng(seed)
+    if rng is None:
+        rng = np.random.default_rng(seed)
     if n <= exact_limit:
         bits = ((np.arange(1 << n)[:, None] >> np.arange(n)) & 1) * 2 - 1
         null_means = (bits * arr[None, :]).mean(axis=1)
@@ -791,7 +844,7 @@ def holm_adjust(p_values: Sequence[Optional[float]]) -> List[Optional[float]]:
 def within_category_permutation_test(
     matrix: np.ndarray,
     n_perm: int = 20000,
-    seed: int = 2027,
+    seed: int = 20264005,
 ) -> Optional[float]:
     mat = np.asarray(matrix, dtype=np.float64)
     if mat.ndim != 2:

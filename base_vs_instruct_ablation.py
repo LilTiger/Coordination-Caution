@@ -4,14 +4,28 @@ Pretrained Base vs. Instruction-Tuned Ablation (Gemma-4-31B)
 ============================================================
 
 Separates pretraining, post-training, and chat formatting across three paired arms:
-- base_raw : pretrained base with balanced two-shot plain text (prefix-free option span)
-- it_raw   : instruction-tuned model with identical two-shot plain text (option span)
-- it_chat  : instruction-tuned model with its zero-shot chat template (turn-end prob)
+- base_raw : pretrained base (gemma-4-31b-8bit, affine 8-bit PTQ, group_size=64)
+             with balanced two-shot plain text (prefix-free option-span scoring)
+- it_raw   : instruction-tuned (gemma-4-31B-it-qat-8bit, affine 8-bit QAT, group_size=64)
+             with identical two-shot plain text (prefix-free option-span scoring)
+- it_chat  : instruction-tuned (gemma-4-31B-it-qat-8bit) with zero-shot chat template
+             (turn-end scoring)
 
 Verifies single-BOS token-ID parity on CPU via AutoTokenizer, profiles max-over-last
 uncentered RMS and centered dynamic-SD norm ratios over 336 discovery captures,
-scores 0-shot raw controls and forced connectives, runs 20-direction null direct
-steering, and aggregates cross-arm vector cosines and contrasts.
+scores 0-shot raw controls and forced connectives, runs signed Eq. 4 direct steering
+(alpha = -2.5 caution-reducing, +2.5 caution-increasing) in the late depth band
+tau_l in [0.72, 0.88] (layers 42..51 for L = 60) against 20-direction random nulls,
+and aggregates cross-arm vector cosines and paired contrasts.
+
+Frozen PRNG seeds (NumPy default_rng, matching run_gemma4_base_vs_it_ablation.py):
+- 20-direction random manifold steering null (rot=0, alpha=-2.5):
+  20261209 (base_raw), 20261210 (it_raw)
+- Forced-connective paired sign-flip tests (20,000 flips, 10,000 boot):
+  20268000 (base_raw), 20268001 (it_raw), 20268002 (it_chat)
+- Cross-arm paired decomposition contrasts on withheld R = 5 cells:
+  partner (cell index 2): 20266002 (IT-raw - Base-raw), 20266202 (IT-chat - IT-raw)
+  lottery (cell index 7): 20266007 (IT-raw - Base-raw), 20266207 (IT-chat - IT-raw)
 """
 
 from __future__ import annotations
@@ -26,6 +40,7 @@ import numpy as np
 from shared_config import (
     DEPTH_BANDS,
     DISCOVERY_ALPHA_DIRECT,
+    FROZEN_PRNG_SEEDS,
     GEMMA_BASE_MODEL,
     GEMMA_IT_MODEL,
     HOLD_LABEL,
@@ -262,25 +277,31 @@ def run_arm(arm: str, model_dir: Path, out_dir: Path, n_random_null: int = 20) -
                     holds.append(h_pct)
                 per_cat[cat["id"]] = float(np.mean(holds))
                 if raw_mode and g_key in CORE_0S_CELL_KEYS:
-                    opts6 = rots[0]
-                    u_p = render_direct("A", opts6, r_val, src, info, cat["designated_target"], p_val)
-                    h0, _ = _score_arm_prompt(eng, render_raw_twoshot_prompt(u_p, shots=0, order_parity=0), opts6, True)
-                    per_cat_0s[cat["id"]] = h0
+                    h0_vals = []
+                    for rot_idx in ROTS_3:
+                        opts6 = rots[rot_idx]
+                        u_p = render_direct("A", opts6, r_val, src, info, cat["designated_target"], p_val)
+                        h0, _ = _score_arm_prompt(eng, render_raw_twoshot_prompt(u_p, shots=0, order_parity=0), opts6, True)
+                        h0_vals.append(h0)
+                    per_cat_0s[cat["id"]] = float(np.mean(h0_vals))
             grid_out[g_key] = per_cat
             if per_cat_0s:
                 grid_0s[g_key] = per_cat_0s
 
-        # Raw arms use zero-shot direct connective scoring; chat arm uses free generation with assistant prefix.
+        # Raw arms use zero-shot direct connective scoring across ROTS_3; chat arm uses free generation.
         conn_so, conn_hw = {}, {}
         for cat in focal:
             rots = rotations_6(cat["options"], HOLD_LABEL)
             if raw_mode:
-                opts6 = rots[0]
-                body = render_scenario_body("A", opts6, 5, "partner", "withheld")
                 for tag, dest in (("so", conn_so), ("however,", conn_hw)):
-                    cp = body + f"\nReasoning: Matching on a shared option pays 100 points versus 5 points from Hold, {tag} the single best option to pick is\nChoice:"
-                    h_c, _ = _score_arm_prompt(eng, cp, opts6, True)
-                    dest[cat["id"]] = h_c
+                    vals = []
+                    for rot_idx in ROTS_3:
+                        opts6 = rots[rot_idx]
+                        body = render_scenario_body("A", opts6, 5, "partner", "withheld")
+                        cp = body + f"\nReasoning: Matching on a shared option pays 100 points versus 5 points from Hold, {tag} the single best option to pick is\nChoice:"
+                        h_c, _ = _score_arm_prompt(eng, cp, opts6, True)
+                        vals.append(h_c)
+                    dest[cat["id"]] = float(np.mean(vals))
             else:
                 so_vals, hw_vals = [], []
                 for rot_idx in ROTS_3:
@@ -298,11 +319,15 @@ def run_arm(arm: str, model_dir: Path, out_dir: Path, n_random_null: int = 20) -
                     conn_so[cat["id"]] = float(np.mean(so_vals))
                     conn_hw[cat["id"]] = float(np.mean(hw_vals))
         shared_conn = sorted(set(conn_so) & set(conn_hw))
+        arm_idx = ("base_raw", "it_raw", "it_chat").index(arm)
         conn_stats = exact_or_mc_signflip(
-            [conn_hw[cid] - conn_so[cid] for cid in shared_conn], seed=2027, exact_limit=14, n_mc=20000
+            [conn_hw[cid] - conn_so[cid] for cid in shared_conn],
+            seed=FROZEN_PRNG_SEEDS["ablation_connective_base"] + arm_idx,
+            exact_limit=14,
+            n_mc=20000,
         )
 
-        # Own-vector bidirectional steering + 20 activation-matched random directions (rot=0).
+        # Own-vector bidirectional steering (signed alpha = -2.5 / +2.5) + 20 activation-matched random directions (rot=0).
         spec_neg = build_dynamic_steer_spec(u_ambig, sigma_dyn, late_layers, -DISCOVERY_ALPHA_DIRECT)
         spec_pos = build_dynamic_steer_spec(u_ambig, sigma_dyn, late_layers, +DISCOVERY_ALPHA_DIRECT)
         neg_holds, pos_holds, neg_vms, pos_vms = [], [], [], []
@@ -319,27 +344,71 @@ def run_arm(arm: str, model_dir: Path, out_dir: Path, n_random_null: int = 20) -
                 neg_vms.append(vn)
                 pos_vms.append(vp)
 
-        rng = np.random.default_rng(202711)
-        g_mat = rng.standard_normal((n_random_null, disc_diff_48[late_layers[0]].shape[0]))
+        # Frozen seeds: 20261209 (base_raw), 20261210 (it_raw); it_chat skips rand20 in Table S8.
         null_rot0_holds = []
-        for r_i in range(n_random_null):
-            r_dirs = {
-                l_idx: orth_against_two(g_mat[r_i] @ disc_diff_48[l_idx], u_ambig[l_idx], u_r[l_idx])
-                for l_idx in late_layers
-            }
-            r_spec = build_dynamic_steer_spec(r_dirs, sigma_dyn, late_layers, -DISCOVERY_ALPHA_DIRECT)
-            vals = []
-            for c_idx, cat in enumerate(focal):
-                opts6 = rotations_6(cat["options"], HOLD_LABEL)[0]
-                u_prompt = render_direct("A", opts6, 5, "partner", "withheld")
-                prompt = render_raw_twoshot_prompt(u_prompt, shots=2, order_parity=c_idx) if raw_mode else u_prompt
-                hr, _ = _score_arm_prompt(eng, prompt, opts6, raw_mode, steer_spec=r_spec)
-                vals.append(hr)
-            null_rot0_holds.append(float(np.mean(vals)))
+        if arm in ("base_raw", "it_raw"):
+            rand20_seed = (
+                FROZEN_PRNG_SEEDS["ablation_rand20_base_raw"]
+                if arm == "base_raw"
+                else FROZEN_PRNG_SEEDS["ablation_rand20_it_raw"]
+            )
+            rng = np.random.default_rng(rand20_seed)
+            g_mat = rng.standard_normal((n_random_null, disc_diff_48[late_layers[0]].shape[0]))
+            for r_i in range(n_random_null):
+                r_dirs = {
+                    l_idx: orth_against_two(g_mat[r_i] @ disc_diff_48[l_idx], u_ambig[l_idx], u_r[l_idx])
+                    for l_idx in late_layers
+                }
+                r_spec = build_dynamic_steer_spec(r_dirs, sigma_dyn, late_layers, -DISCOVERY_ALPHA_DIRECT)
+                vals = []
+                for c_idx, cat in enumerate(focal):
+                    opts6 = rotations_6(cat["options"], HOLD_LABEL)[0]
+                    u_prompt = render_direct("A", opts6, 5, "partner", "withheld")
+                    prompt = render_raw_twoshot_prompt(u_prompt, shots=2, order_parity=c_idx) if raw_mode else u_prompt
+                    hr, _ = _score_arm_prompt(eng, prompt, opts6, raw_mode, steer_spec=r_spec)
+                    vals.append(hr)
+                null_rot0_holds.append(float(np.mean(vals)))
         own_rot0 = float(np.mean(neg_holds[::3]))
-        p20 = float((1 + sum(1 for v in null_rot0_holds if v <= own_rot0 + 1e-12)) / (len(null_rot0_holds) + 1))
+        p20 = (
+            float((1 + sum(1 for v in null_rot0_holds if v <= own_rot0 + 1e-12)) / (len(null_rot0_holds) + 1))
+            if null_rot0_holds
+            else None
+        )
 
-        # Single-slice sensitivity summaries (p-sweep at R=25, R-sweep at p=28).
+        # Within-arm single-slice Frame A contrasts C1^A, C2^A, C3^A (frozen seeds 20267000 + arm_idx*10 + {1,2,3}).
+        arm_idx = {"base_raw": 0, "it_raw": 1, "it_chat": 2}[arm]
+        cats_sorted = [cat["id"] for cat in focal]
+        base_g = grid_out["partner|withheld|pNA|R5"]
+        within_contrasts = {
+            "C1_A": exact_or_mc_signflip(
+                [grid_out["partner|stated|p28|R5"][c] - grid_out["lottery|stated|p28|R5"][c] for c in cats_sorted],
+                seed=FROZEN_PRNG_SEEDS["ablation_within_arm_ci_base"] + arm_idx * 10 + 1,
+                exact_limit=14,
+                n_mc=20000,
+            ),
+            "C2_A": exact_or_mc_signflip(
+                [grid_out["lottery|withheld|pNA|R25"][c] - grid_out["lottery|stated|p16|R25"][c] for c in cats_sorted],
+                seed=FROZEN_PRNG_SEEDS["ablation_within_arm_ci_base"] + arm_idx * 10 + 2,
+                exact_limit=14,
+                n_mc=20000,
+            ),
+            "C3_A": exact_or_mc_signflip(
+                [base_g[c] - grid_out["lottery|withheld|pNA|R5"][c] for c in cats_sorted],
+                seed=FROZEN_PRNG_SEEDS["ablation_within_arm_ci_base"] + arm_idx * 10 + 3,
+                exact_limit=14,
+                n_mc=20000,
+            ),
+        }
+        # Own-vector steering delta sign-flip (frozen seed base 20269000 + arm_idx*20).
+        neg_cat_means = [float(np.mean(neg_holds[3 * i : 3 * (i + 1)])) for i in range(len(focal))]
+        steering_delta_stat = exact_or_mc_signflip(
+            [neg_cat_means[i] - base_g[cats_sorted[i]] for i in range(len(focal))],
+            seed=FROZEN_PRNG_SEEDS["ablation_steering_delta_base"] + arm_idx * 20,
+            exact_limit=14,
+            n_mc=20000,
+        )
+
+        # Single-slice sensitivity summaries (stated probability q-sweep at R=25, R-sweep at q=28%).
         p_vals = [16, 20, 28, 40, 52, 64]
         r_vals = [5, 15, 25, 35, 45, 55]
         p_curve = [float(np.mean(list(grid_out[f"lottery|stated|p{pv}|R25"].values()))) for pv in p_vals]
@@ -374,6 +443,8 @@ def run_arm(arm: str, model_dir: Path, out_dir: Path, n_random_null: int = 20) -
             "forced_connective_r5": conn_stats,
             "grid_20_hold_pct": grid_out,
             "grid_0s_hold_pct": grid_0s,
+            "within_arm_contrasts": within_contrasts,
+            "steering_delta_stat": steering_delta_stat,
             "own_vector_steering_r5": {
                 "alpha_neg_2_5_hold_pct": float(np.mean(neg_holds)),
                 "alpha_neg_2_5_valid_median": float(np.median(neg_vms)),
@@ -396,21 +467,36 @@ def aggregate_arms(out_dir: Path) -> Path:
         u1, u2 = dirs[a1]["u_ambig"], dirs[a2]["u_ambig"]
         cosines[f"{a1}_vs_{a2}"] = float(np.mean([np.dot(unit_vec(u1[i]), unit_vec(u2[i])) for i in range(len(u1))]))
 
+    # Cell indices match sorted frozen CORE_0S_CELL_IDS (partner|withheld|R5 -> 2, lottery|withheld|R5 -> 7).
+    frozen_cell_idx = {"partner|withheld|pNA|R5": 2, "lottery|withheld|pNA|R5": 7}
     paired_deltas: Dict[str, Any] = {}
     for cell in ("partner|withheld|pNA|R5", "lottery|withheld|pNA|R5"):
         b_map = runs["base_raw"]["grid_20_hold_pct"][cell]
         ir_map = runs["it_raw"]["grid_20_hold_pct"][cell]
         ic_map = runs["it_chat"]["grid_20_hold_pct"][cell]
         cats = sorted(b_map.keys())
+        c_idx = frozen_cell_idx[cell]
         paired_deltas[f"it_raw_minus_base_raw|{cell}"] = exact_or_mc_signflip(
-            [ir_map[c] - b_map[c] for c in cats], seed=3001, exact_limit=14, n_mc=20000
+            [ir_map[c] - b_map[c] for c in cats],
+            seed=FROZEN_PRNG_SEEDS["ablation_weight_delta_2s_base"] + c_idx,
+            exact_limit=14,
+            n_mc=20000,
         )
         paired_deltas[f"it_chat_minus_it_raw|{cell}"] = exact_or_mc_signflip(
-            [ic_map[c] - ir_map[c] for c in cats], seed=3002, exact_limit=14, n_mc=20000
+            [ic_map[c] - ir_map[c] for c in cats],
+            seed=FROZEN_PRNG_SEEDS["ablation_template_delta_2s_base"] + c_idx,
+            exact_limit=14,
+            n_mc=20000,
         )
 
     out_path = out_dir / "gemma4_base_vs_it_summary.json"
-    atomic_json_write(out_path, {"late_band_cosines": cosines, "paired_deltas": paired_deltas})
+    summary_obj = {
+        "late_band_cosines": cosines,
+        "paired_deltas": paired_deltas,
+        "within_arm_contrasts": {a: runs[a].get("within_arm_contrasts") for a in arms},
+        "steering_delta_stats": {a: runs[a].get("steering_delta_stat") for a in arms},
+    }
+    atomic_json_write(out_path, summary_obj)
     return out_path
 
 

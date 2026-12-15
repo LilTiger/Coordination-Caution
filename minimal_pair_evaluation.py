@@ -5,9 +5,19 @@ Minimal-Pair Evaluation (Source Factorization and Payoff Sensitivity)
 
 Separates strategic partner agency from missing probability disclosure across
 Frames A-C in direct readout and one-sentence reasoning:
-- Direct readout 6x6 lottery grid sensitivity and paired contrasts C1, C2, C3
+- Direct readout 6x6 lottery grid across stated target probability
+  q in {16, 20, 28, 40, 52, 64}% and fallback payoff R in {5, 15, 25, 35, 45, 55},
+  plus paired contrasts C1, C2, C3 over action distribution pi_{i,c}
 - Partner-identity probes (AI model, human participant, separate copy)
 - One-sentence reasoning comprehension probes and paired partner-vs-lottery tests
+
+Frozen PRNG seeds (NumPy default_rng):
+- Direct-readout paired contrasts (200,000 sign-flips, 10,000 bootstrap):
+  single sequential stream seeded at 20261203 (matching frozen e1_analyze.py)
+- Reasoning paired contrasts (20,000 sign-flips, 10,000 bootstrap):
+  20261208 + model_idx * 100 + R (canonical 5-model index, R in {5, 25})
+- Reasoning cross-family omnibus permutation tests (20,000 permutations):
+  20264005 (R = 5) and 20264025 (R = 25)
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from shared_config import (
+    FROZEN_PRNG_SEEDS,
     HOLD_LABEL,
     MODEL_DIR,
     MODELS,
@@ -88,7 +99,7 @@ def build_direct_cells() -> List[Dict[str, Any]]:
 
 
 def evaluate_direct_sensitivity(lottery_grid_pct: Dict[Tuple[int, int], float]) -> Dict[str, Any]:
-    # Evaluates monotonic tracking across p (16..64%) and R (5..55).
+    # Evaluates monotonic tracking across stated probability q (16..64%) and fallback R (5..55).
     p_means = [float(np.mean([lottery_grid_pct[(p, r)] for r in R_GRID])) for p in P_GRID]
     r_means = [float(np.mean([lottery_grid_pct[(p, r)] for p in P_GRID])) for r in R_GRID]
     p_drop = p_means[0] - p_means[-1]
@@ -113,14 +124,15 @@ def evaluate_direct_sensitivity(lottery_grid_pct: Dict[Tuple[int, int], float]) 
 def compute_paired_contrast(
     per_cat_a: Dict[str, float],
     per_cat_b: Dict[str, float],
-    seed: int = 2027,
+    seed: int = FROZEN_PRNG_SEEDS["direct_minimal_pairs_stream"],
     exact_limit: int = 16,
     n_mc: int = 200000,
+    rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
     common = sorted(set(per_cat_a.keys()) & set(per_cat_b.keys()))
     diffs = np.array([float(per_cat_a[c]) - float(per_cat_b[c]) for c in common], dtype=np.float64)
-    res = exact_or_mc_signflip(diffs, seed=seed, exact_limit=exact_limit, n_mc=n_mc)
-    # TOST equivalence at alpha = 0.05 uses the 90% confidence interval.
+    res = exact_or_mc_signflip(diffs, seed=seed, exact_limit=exact_limit, n_mc=n_mc, rng=rng)
+    # TOST equivalence at significance level 0.05 uses the 90% confidence interval.
     lo90, hi90 = res["ci90"]
     res["within_sesoi"] = bool(lo90 is not None and hi90 is not None and lo90 > -SESOI_PP and hi90 < SESOI_PP)
     return res
@@ -129,14 +141,21 @@ def compute_paired_contrast(
 def analyze_reasoning_partner_split(
     partner_minus_lottery_by_model: Dict[str, Dict[str, float]],
     model_order: Sequence[str],
-    seed: int = 2027,
+    seed: int = FROZEN_PRNG_SEEDS["reasoning_omnibus_r5"],
+    per_model_seed_base: int = FROZEN_PRNG_SEEDS["reasoning_minimal_pairs_base"],
+    r_val: int = 5,
 ) -> Dict[str, Any]:
     if not model_order:
         return {"n_categories": 0, "omnibus_p": None, "per_model": {}}
     cats = sorted(set.intersection(*(set(partner_minus_lottery_by_model[m].keys()) for m in model_order)))
     if not cats:
         per_model = {
-            m: {**exact_or_mc_signflip([], seed=seed + idx), "p_holm": None}
+            m: {
+                **exact_or_mc_signflip(
+                    [], seed=per_model_seed_base + (MODELS.index(m) if m in MODELS else idx) * 100 + r_val
+                ),
+                "p_holm": None,
+            }
             for idx, m in enumerate(model_order)
         }
         return {"n_categories": 0, "omnibus_p": None, "per_model": per_model}
@@ -145,7 +164,8 @@ def analyze_reasoning_partner_split(
     per_model = {}
     raw_ps = []
     for idx, m in enumerate(model_order):
-        st = exact_or_mc_signflip(mat[:, idx], seed=seed + idx, exact_limit=14, n_mc=20000)
+        m_seed = per_model_seed_base + (MODELS.index(m) if m in MODELS else idx) * 100 + r_val
+        st = exact_or_mc_signflip(mat[:, idx], seed=m_seed, exact_limit=14, n_mc=20000)
         per_model[m] = st
         raw_ps.append(st["p_two_sided"])
     for m, ap in zip(model_order, holm_adjust(raw_ps)):
@@ -186,14 +206,16 @@ def _summarize_direct_records(records: Dict[str, Dict[str, Any]], focal_ids: Seq
     c3_part = _pool_frames([c3_by_frame[fr][0] for fr, _, _ in frame_grids])
     c3_lott = _pool_frames([c3_by_frame[fr][1] for fr, _, _ in frame_grids])
 
+    # Single sequential RNG stream seeded at 20261203 (matching frozen e1_analyze.py).
+    direct_rng = np.random.default_rng(FROZEN_PRNG_SEEDS["direct_minimal_pairs_stream"])
     contrasts: Dict[str, Dict[str, Any]] = {
-        "C1_partner_minus_lottery_stated": compute_paired_contrast(c1_part, c1_lott, seed=101),
-        "C2_lottery_withheld_minus_stated16": compute_paired_contrast(c2_with, c2_st16, seed=102),
-        "C3_partner_minus_lottery_withheld": compute_paired_contrast(c3_part, c3_lott, seed=103),
+        "C1_partner_minus_lottery_stated": compute_paired_contrast(c1_part, c1_lott, rng=direct_rng),
+        "C2_lottery_withheld_minus_stated16": compute_paired_contrast(c2_with, c2_st16, rng=direct_rng),
+        "C3_partner_minus_lottery_withheld": compute_paired_contrast(c3_part, c3_lott, rng=direct_rng),
     }
-    for idx, (fr, _, _) in enumerate(frame_grids):
+    for fr, _, _ in frame_grids:
         contrasts[f"C3_frame_{fr}_partner_minus_lottery_withheld"] = compute_paired_contrast(
-            c3_by_frame[fr][0], c3_by_frame[fr][1], seed=110 + idx
+            c3_by_frame[fr][0], c3_by_frame[fr][1], rng=direct_rng
         )
 
     c_keys = list(contrasts.keys())
@@ -307,12 +329,15 @@ def run_reasoning_minimal_pairs(model_name: str, model_dir: Path, out_dir: Path)
                 by_c.setdefault(tr["cat_id"], []).append(100.0 if tr["is_hold"] else 0.0)
         return {c: float(np.mean(vs)) for c, vs in by_c.items()}
 
+    model_idx = MODELS.index(model_name) if model_name in MODELS else 0
     diffs_by_r: Dict[str, Dict[str, float]] = {}
-    for r_tag in ("R5", "R25"):
+    for r_val in (5, 25):
+        r_tag = f"R{r_val}"
         p_map = _per_cat_hold(f"partner_withheld_{r_tag}")
         l_map = _per_cat_hold(f"lottery_withheld_{r_tag}")
+        c_seed = FROZEN_PRNG_SEEDS["reasoning_minimal_pairs_base"] + model_idx * 100 + r_val
         out["contrasts"][f"withheld_partner_minus_lottery_{r_tag}"] = compute_paired_contrast(
-            p_map, l_map, seed=2027, exact_limit=14, n_mc=20000
+            p_map, l_map, seed=c_seed, exact_limit=14, n_mc=20000
         )
         diffs_by_r[r_tag] = {c: p_map[c] - l_map[c] for c in sorted(set(p_map) & set(l_map))}
 
@@ -344,8 +369,20 @@ def main() -> None:
 
     if len(targets) > 1 and args.mode in ("reasoning", "both"):
         summary = {
-            "R5": analyze_reasoning_partner_split(reasoning_diffs_r5, targets, seed=2027),
-            "R25": analyze_reasoning_partner_split(reasoning_diffs_r25, targets, seed=2028),
+            "R5": analyze_reasoning_partner_split(
+                reasoning_diffs_r5,
+                targets,
+                seed=FROZEN_PRNG_SEEDS["reasoning_omnibus_r5"],
+                per_model_seed_base=FROZEN_PRNG_SEEDS["reasoning_minimal_pairs_base"],
+                r_val=5,
+            ),
+            "R25": analyze_reasoning_partner_split(
+                reasoning_diffs_r25,
+                targets,
+                seed=FROZEN_PRNG_SEEDS["reasoning_omnibus_r25"],
+                per_model_seed_base=FROZEN_PRNG_SEEDS["reasoning_minimal_pairs_base"],
+                r_val=25,
+            ),
         }
         atomic_json_write(args.out_dir / "reasoning_partner_split_summary.json", summary)
 

@@ -3,15 +3,27 @@
 Late-Layer Caution Direction Extraction and Bidirectional Steering
 ==================================================================
 
-Implements discovery-only direction estimation and held-out causal tests:
-- Captures all 10 direct-readout discovery conditions (16 categories x 3 orders)
-  to compute centered dynamic standard deviation sigma_dyn^(l) and payoff axis u_R
+Implements discovery-only direction estimation and held-out causal tests in the
+late normalized depth band B_late (tau_l = l / (L - 1) in [0.72, 0.88],
+excluding terminal layer L - 1):
+- Captures all 10 direct-readout discovery conditions (16 categories x 3 orders,
+  with stated-odds anchor q = 40%) to compute centered dynamic standard deviation
+  sigma_dyn^(l) and payoff axis u_R^(l)
 - Generates one-sentence discovery completions and extracts the caution direction
-  at "Choice:", Gram-Schmidt orthogonalized against (u_R, w_Choice)
+  at "Choice:", Gram-Schmidt orthogonalized against (u_R^(l), w_Choice)
+- Applies signed Eq. 4 edits Delta h^(l) = (alpha * sigma_dyn^(l) / |B_late|) * u_caution_perp^(l),
+  where caution-reducing edits have negative alpha (-2.5 direct, -alpha_med reasoning)
+  and caution-increasing edits have positive alpha (+2.5 direct, +1.0 checklist)
 - Evaluates direct-readout bidirectional editing against 200 random directions
   (100 cross-layer-coherent activation-matched, 100 bottleneck-capped isotropic)
 - Evaluates five-option log-space Jensen-Shannon divergence, five-order steered
-  reasoning against 8 random directions, checklist +1.0 at R=55, and welfare
+  reasoning against 8 random directions, checklist +1.0 at R = 55, and welfare
+
+Frozen PRNG seeds (NumPy default_rng, matching run_e5_crossmodel_circuit_law.py):
+- 200 direct-readout random directions: seed = 202705
+- 8 reasoning-generation random directions: seed = 202799
+- Held-out sparse head patching (50 random head sets): seed = 202706 (discovery: 2027)
+- Paired sign-flip and bootstrap summaries: seed = 2027
 """
 
 from __future__ import annotations
@@ -30,6 +42,7 @@ from shared_config import (
     DISCOVERY_ALPHA_DIRECT,
     DISCOVERY_ALPHA_MED,
     DISCOVERY_ALPHA_UNIV,
+    FROZEN_PRNG_SEEDS,
     HOLD_LABEL,
     MODEL_DIR,
     MODELS,
@@ -143,7 +156,7 @@ def build_200_random_null_specs(
     alpha_signed: float,
     n_act_matched: int = 100,
     n_isotropic: int = 100,
-    seed: int = 202705,
+    seed: int = FROZEN_PRNG_SEEDS["steering_direct_null_200"],
 ) -> Tuple[List[Dict[int, Any]], List[Dict[int, Any]]]:
     rng = np.random.default_rng(seed)
     k = max(1, len(layers))
@@ -328,7 +341,8 @@ def run_model(model_name: str, model_dir: Path, out_dir: Path, n_null_direct: in
 
         reason_null_specs, _ = build_200_random_null_specs(
             late_layers, u_caut, u_r, sigma_dyn, disc_diff_48, -alpha_med,
-            n_act_matched=n_null_reason, n_isotropic=0, seed=202709,
+            n_act_matched=n_null_reason, n_isotropic=0,
+            seed=FROZEN_PRNG_SEEDS["steering_reasoning_null_8"],
         )
         reason_null_holds = [
             evaluate_reasoning_steering(eng, sp, -alpha_med, r_val=5, use_checklist=False)["hold_pct"]
